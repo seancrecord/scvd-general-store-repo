@@ -455,6 +455,9 @@ export type SanctionsScreen = (
  * payment. The one answer that permits money to move is the oracle
  * saying false, byte for byte.
  */
+// Note: Chainalysis stopped updating its public sanctions oracle contracts
+// in March 2026; use sanctionsApiScreen() or another maintained oracle for
+// post-March 2026 designations and removals.
 export const SANCTIONS_ORACLE_BASE =
   "0x3A91A31cB3dC49b4db9Ce721F50a9D076c8D739B";
 const IS_SANCTIONED_SELECTOR = "0xdf592f7d";
@@ -565,6 +568,74 @@ export async function raiseScreenUnavailable(
     detail: `OURS to check, no money moved — the sanctions screen did not answer at ${door}, so the rule failed closed and the payout was refused. The screen said: ${source}. Every payout this store makes (bounty rewards, credit cash-outs, the launch check) waits behind this screen, so while it stays silent the board turns every walker away. It reads the on-chain oracle over the RPC ladder, so silence means every provider on it refused or timed out: check the RPC keys and their quotas first. The claims turned away are on /admin/bounties; nothing is owed and nothing needs refunding.`,
     key: door,
   }).catch(() => undefined);
+}
+
+/**
+ * Opt-in keyless HTTPS sanctions screen (compatible with
+ * GET {base}/v1/check/{address}?only=sanctions, e.g. https://eaglevirtual.com).
+ * Same fail-closed contract as oracleScreen(): non-200 responses, timeouts,
+ * incomplete coverage (sanctions.complete !== true), or unrecognized status
+ * values return `listed: null` so upstream withholds payment.
+ */
+export function sanctionsApiScreen(
+  apiBaseUrl = "https://eaglevirtual.com",
+  apiKey?: string,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = RPC_TIMEOUT_MS,
+): SanctionsScreen {
+  let base: URL;
+  try {
+    base = new URL(apiBaseUrl.trim());
+  } catch {
+    throw new Error("sanctionsApiScreen apiBaseUrl must be a valid https:// URL");
+  }
+  if (base.protocol !== "https:" || base.username || base.password) {
+    throw new Error("sanctionsApiScreen apiBaseUrl must use an https:// origin without credentials");
+  }
+  const basePath = base.pathname.replace(/\/+$/, "");
+  const source = `HTTPS sanctions API (${base.hostname})`;
+  return async (address: string) => {
+    const trimmed = address.trim();
+    if (!trimmed) {
+      return { listed: null, source: `${source} — empty address` };
+    }
+    const endpoint = new URL(base.origin);
+    endpoint.pathname = `${basePath}/v1/check/${encodeURIComponent(trimmed)}`;
+    endpoint.searchParams.set("only", "sanctions");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const headers: Record<string, string> = { Accept: "application/json" };
+      const key = apiKey?.trim();
+      if (key) headers.Authorization = `Bearer ${key}`;
+      const response = await fetchImpl(endpoint.toString(), {
+        method: "GET",
+        redirect: "error",
+        headers,
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        return { listed: null, source: `${source} (HTTP ${response.status})` };
+      }
+      const body = (await response.json()) as {
+        sanctions?: { complete?: unknown; status?: unknown };
+      };
+      if (body?.sanctions?.complete !== true) {
+        return { listed: null, source: `${source} (incomplete coverage)` };
+      }
+      if (body.sanctions.status === "SANCTIONED") {
+        return { listed: true, source };
+      }
+      if (body.sanctions.status === "NONE" || body.sanctions.status === "UNSANCTIONED") {
+        return { listed: false, source };
+      }
+      return { listed: null, source: `${source} (unrecognized status)` };
+    } catch {
+      return { listed: null, source: `${source} (unreachable)` };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 }
 
 export function chainalysisScreen(
